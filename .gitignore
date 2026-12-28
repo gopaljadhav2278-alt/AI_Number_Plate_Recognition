@@ -1,8 +1,8 @@
+.env
 venv/
 venv312/
-.venv/
 __pycache__/
 *.pyc
-.env
 .streamlit/secrets.toml
+images/car_files/
 output/

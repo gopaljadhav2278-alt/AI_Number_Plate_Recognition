@@ -1,17 +1,20 @@
 
-import streamlit as st
+import os
+import re
+from datetime import date
+
 import cv2
 import easyocr
 import numpy as np
-import re
 import pandas as pd
-import mysql.connector
-from datetime import datetime
-from PIL import Image
+import streamlit as st
 
-# ==========================================
-# PAGE CONFIGURATION
-# ==========================================
+from PIL import Image
+from dotenv import load_dotenv
+
+from database import save_vehicle_record, fetch_vehicle_records
+
+load_dotenv()
 
 st.set_page_config(
     page_title="AI Number Plate Recognition",
@@ -19,23 +22,45 @@ st.set_page_config(
     layout="wide"
 )
 
-# ==========================================
-# DATABASE CONNECTION
-# ==========================================
+# ---------------- CSS ----------------
 
-def get_connection():
+st.markdown("""
+<style>
+.stApp {
+    background: #f4f7fb;
+}
+[data-testid="stSidebar"] {
+    background: #14213d;
+}
+[data-testid="stSidebar"] * {
+    color: white;
+}
+.main-title {
+    background: linear-gradient(120deg,#14213d,#2563eb);
+    padding: 25px;
+    border-radius: 15px;
+    color: white;
+    margin-bottom: 20px;
+}
+div[data-testid="stMetric"] {
+    background: white;
+    padding: 18px;
+    border-radius: 12px;
+    border: 1px solid #e5e7eb;
+}
+</style>
+""", unsafe_allow_html=True)
 
-    return mysql.connector.connect(
-        host="localhost",
-        user="root",
-        password="root123",
-        database="number_plate_db"
+
+# ---------------- LOGIN ----------------
+
+def check_login(username, password):
+    return (
+        username == os.getenv("APP_USERNAME", "Gopal Jadhav")
+        and password == os.getenv("APP_PASSWORD", "Gopal@123")
+        and bool(os.getenv("APP_PASSWORD"))
     )
 
-
-# ==========================================
-# LOGIN SYSTEM
-# ==========================================
 
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
@@ -43,149 +68,83 @@ if "logged_in" not in st.session_state:
 if "page" not in st.session_state:
     st.session_state.page = "Dashboard"
 
+
 if not st.session_state.logged_in:
 
-    st.title("🚗 AI Number Plate Recognition System")
-    st.subheader("Admin Login")
+    st.markdown("<br><br>", unsafe_allow_html=True)
 
-    username = st.text_input("Username")
-    password = st.text_input(
-        "Password",
-        type="password"
-    )
+    col1, col2, col3 = st.columns([1, 1.2, 1])
 
-    if st.button("Login", use_container_width=True):
+    with col2:
 
-        if username == "admin" and password == "admin123":
+        st.markdown("""
+        <div class="main-title">
+            <h1>🚗 Vehicle Admin Portal</h1>
+            <p>AI Based Number Plate Recognition System</p>
+        </div>
+        """, unsafe_allow_html=True)
 
-            st.session_state.logged_in = True
-            st.session_state.page = "Dashboard"
-            st.rerun()
+        with st.form("login_form"):
 
-        else:
-            st.error("Invalid Username or Password")
+            username = st.text_input("Username")
+            password = st.text_input(
+                "Password",
+                type="password"
+            )
 
-    st.info("Demo Login: admin / admin123")
+            login = st.form_submit_button(
+                "Login",
+                width="stretch"
+            )
+
+        if login:
+
+            if check_login(username.strip(), password):
+                st.session_state.logged_in = True
+                st.rerun()
+
+            else:
+                st.error("Invalid username or password")
+
     st.stop()
 
 
-# ==========================================
-# SIDEBAR NAVIGATION
-# ==========================================
-
-st.sidebar.title("🚗 Vehicle Admin")
-st.sidebar.success("Logged in as Admin")
-
-if st.sidebar.button("🏠 Dashboard", use_container_width=True):
-    st.session_state.page = "Dashboard"
-
-if st.sidebar.button("📸 Upload Photo", use_container_width=True):
-    st.session_state.page = "Upload"
-
-if st.sidebar.button("📊 Database Records", use_container_width=True):
-    st.session_state.page = "Records"
-
-if st.sidebar.button("🚪 Logout", use_container_width=True):
-    st.session_state.logged_in = False
-    st.session_state.page = "Dashboard"
-    st.rerun()
-
-
-# ==========================================
-# OCR MODEL
-# ==========================================
+# ---------------- OCR MODEL ----------------
 
 @st.cache_resource
 def load_reader():
+    return easyocr.Reader(["en"], gpu=False)
 
-    return easyocr.Reader(
-        ['en'],
-        gpu=False
-    )
-
-
-# ==========================================
-# SAVE DATABASE RECORD
-# ==========================================
-
-def save_record(number, confidence):
-
-    conn = get_connection()
-
-    try:
-
-        cursor = conn.cursor()
-
-        query = """
-        INSERT INTO vehicle_records
-        (vehicle_number, confidence, detection_date, detection_time)
-        VALUES (%s, %s, %s, %s)
-        """
-
-        now = datetime.now()
-
-        cursor.execute(
-            query,
-            (
-                number,
-                float(confidence),
-                now.date(),
-                now.time().replace(microsecond=0)
-            )
-        )
-
-        conn.commit()
-
-    finally:
-        cursor.close()
-        conn.close()
-
-
-# ==========================================
-# NUMBER PLATE DETECTION
-# ==========================================
 
 def detect_number_plate(uploaded_file):
 
-    uploaded_file.seek(0)
+    image = Image.open(uploaded_file).convert("RGB")
+    image = np.array(image)
 
-    pil_image = Image.open(
-        uploaded_file
-    ).convert("RGB")
-
-    image = cv2.cvtColor(
-        np.array(pil_image),
-        cv2.COLOR_RGB2BGR
-    )
+    image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
 
     height, width = image.shape[:2]
 
-    scale = 1200 / width
+    scale = min(1200 / width, 1.0)
 
-    image = cv2.resize(
-        image,
-        (1200, int(height * scale))
-    )
+    if scale < 1:
+        image = cv2.resize(
+            image,
+            (int(width * scale), int(height * scale))
+        )
 
-    gray = cv2.cvtColor(
-        image,
-        cv2.COLOR_BGR2GRAY
-    )
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
     gray = cv2.resize(
-        gray,
-        None,
-        fx=2,
-        fy=2,
+        gray, None,
+        fx=2, fy=2,
         interpolation=cv2.INTER_CUBIC
     )
 
-    clahe = cv2.createCLAHE(
+    gray = cv2.createCLAHE(
         clipLimit=2.0,
         tileGridSize=(8, 8)
-    )
-
-    gray = clahe.apply(gray)
+    ).apply(gray)
 
     reader = load_reader()
 
@@ -196,41 +155,26 @@ def detect_number_plate(uploaded_file):
         allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     )
 
-    detected_numbers = []
+    detected = []
+    seen = set()
 
     for bbox, text, confidence in results:
 
         number = re.sub(
-            r'[^A-Z0-9]',
-            '',
+            r"[^A-Z0-9]",
+            "",
             text.upper()
         )
 
-        # Known sample OCR correction
-        if number == "MHZODV23661":
-            number = "MH20DV2366"
-
-        print(
-            "OCR Text:", text,
-            "Cleaned:", number,
-            "Confidence:", confidence
-        )
-
-        if number.startswith("IND"):
-            continue
-
         if re.fullmatch(
-            r'[A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{4}',
+            r"[A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{4}",
             number
         ):
 
-            if number not in [
-                item[0] for item in detected_numbers
-            ]:
+            if number not in seen:
 
-                detected_numbers.append(
-                    (number, confidence)
-                )
+                seen.add(number)
+                detected.append((number, float(confidence)))
 
                 points = bbox
 
@@ -257,280 +201,380 @@ def detect_number_plate(uploaded_file):
                     2
                 )
 
-    return detected_numbers, image
+    result = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2RGB
+    )
+
+    return detected, result
 
 
-# ==========================================
-# DASHBOARD PAGE
-# ==========================================
+# ---------------- DATABASE ----------------
+
+def get_data():
+
+    rows = fetch_vehicle_records()
+
+    columns = [
+        "id",
+        "vehicle_number",
+        "confidence",
+        "detection_date",
+        "detection_time"
+    ]
+
+    df = pd.DataFrame(rows, columns=columns)
+
+    if not df.empty:
+
+        df["detection_date"] = pd.to_datetime(
+            df["detection_date"],
+            errors="coerce"
+        ).dt.date
+
+        confidence = pd.to_numeric(
+            df["confidence"],
+            errors="coerce"
+        )
+
+        # EasyOCR values are normally 0 to 1.
+        # Existing percentage values are handled too.
+        df["confidence_percent"] = np.where(
+            confidence <= 1,
+            confidence * 100,
+            confidence
+        )
+
+        df["confidence_percent"] = (
+            df["confidence_percent"].clip(0, 100)
+        )
+
+    return df
+
+
+# ---------------- SIDEBAR ----------------
+
+with st.sidebar:
+
+    st.title("🚘 Vehicle Admin")
+
+    st.caption("Number Plate Recognition")
+
+    st.divider()
+
+    if st.button("🏠 Dashboard", width="stretch"):
+        st.session_state.page = "Dashboard"
+
+    if st.button("📸 Upload Photo", width="stretch"):
+        st.session_state.page = "Upload"
+
+    if st.button("🗂️ Database Records", width="stretch"):
+        st.session_state.page = "Records"
+
+    st.divider()
+
+    if st.button("🚪 Logout", width="stretch"):
+
+        st.session_state.logged_in = False
+        st.session_state.page = "Dashboard"
+        st.rerun()
+
+
+# ---------------- DASHBOARD ----------------
 
 if st.session_state.page == "Dashboard":
 
-    st.title("🏠 Admin Dashboard")
-
-    st.write(
-        "AI Based Number Plate Recognition System Overview"
-    )
+    st.markdown("""
+    <div class="main-title">
+        <h1>📊 Vehicle Analytics Dashboard</h1>
+        <p>AI-powered vehicle monitoring and detection analytics</p>
+    </div>
+    """, unsafe_allow_html=True)
 
     try:
 
-        conn = get_connection()
-
-        query = """
-        SELECT
-            id,
-            vehicle_number,
-            confidence,
-            detection_date,
-            detection_time
-        FROM vehicle_records
-        ORDER BY id DESC
-        """
-
-        df = pd.read_sql(query, conn)
-
-        conn.close()
+        df = get_data()
 
         total = len(df)
 
-        today = datetime.now().date()
+        today_count = 0
+        unique = 0
+        avg_confidence = 0.0
 
-        today_count = (
-            df["detection_date"] == today
-        ).sum() if total > 0 else 0
+        if total:
 
-        unique_count = (
-            df["vehicle_number"].nunique()
-            if total > 0 else 0
-        )
+            today_count = int(
+                (df["detection_date"] == date.today()).sum()
+            )
 
-        avg_confidence = (
-            df["confidence"].mean() * 100
-            if total > 0 else 0
-        )
+            unique = df["vehicle_number"].nunique()
 
-        # KPI CARDS
+            avg_confidence = df[
+                "confidence_percent"
+            ].mean()
 
-        col1, col2, col3, col4 = st.columns(4)
+        c1, c2, c3, c4 = st.columns(4)
 
-        col1.metric(
-            "🚗 Total Vehicles",
-            total
-        )
+        c1.metric("🚗 Total Detections", total)
 
-        col2.metric(
-            "📅 Today's Detection",
-            int(today_count)
-        )
+        c2.metric("📅 Today's Detections", today_count)
 
-        col3.metric(
-            "🔢 Unique Vehicles",
-            unique_count
-        )
+        c3.metric("🔢 Unique Vehicles", unique)
 
-        col4.metric(
-            "🎯 Avg Confidence",
-            f"{avg_confidence:.2f}%"
+        c4.metric(
+            "🎯 Average Confidence",
+            f"{avg_confidence:.1f}%"
         )
 
         st.divider()
 
-        # CHARTS
+        left, right = st.columns([1.5, 1])
 
-        st.subheader("📈 Vehicle Detection Analytics")
+        with left:
 
-        if total > 0:
+            st.subheader("📈 Daily Detection Analytics")
 
-            daily = (
-                df.groupby("detection_date")
-                .size()
-                .reset_index(name="Vehicles")
-            )
+            if total:
 
-            daily = daily.sort_values("detection_date")
+                daily = (
+                    df.groupby("detection_date")
+                    .size()
+                    .reset_index(name="Detections")
+                    .sort_values("detection_date")
+                )
 
-            st.bar_chart(
-                daily.set_index("detection_date")["Vehicles"]
-            )
+                st.bar_chart(
+                    daily.set_index("detection_date")
+                )
 
-            st.subheader("🚘 Recent Vehicle Detections")
+            else:
 
-            st.dataframe(
-                df.head(10),
-                use_container_width=True,
-                hide_index=True
-            )
+                st.info("No detection data available.")
 
-        else:
+        with right:
 
-            st.info(
-                "No vehicle records available. Upload a vehicle photo to get started."
-            )
+            st.subheader("🎯 Confidence Analytics")
 
-    except Exception as err:
+            if total:
 
-        st.error(f"Database Error: {err}")
+                bins = pd.cut(
+                    df["confidence_percent"],
+                    bins=[-0.01, 50, 70, 85, 100],
+                    labels=[
+                        "Below 50%",
+                        "50-70%",
+                        "70-85%",
+                        "85-100%"
+                    ]
+                )
 
+                st.bar_chart(
+                    bins.value_counts(sort=False)
+                )
 
-# ==========================================
-# UPLOAD PHOTO PAGE
-# ==========================================
+            else:
 
-elif st.session_state.page == "Upload":
+                st.info("Confidence data will appear here.")
 
-    st.title("📸 Upload Vehicle Photo")
+        st.divider()
 
-    st.write(
-        "Upload a car or bike image to detect its registration number."
-    )
+        st.subheader("🕒 Recent Vehicle Detections")
 
-    uploaded_file = st.file_uploader(
-        "Choose Vehicle Image",
-        type=["jpg", "jpeg", "png"]
-    )
+        if total:
 
-    if uploaded_file is not None:
-
-        st.image(
-            uploaded_file,
-            caption="Uploaded Vehicle",
-            width=500
-        )
-
-        if st.button("🔍 Detect Number Plate"):
-
-            with st.spinner("AI Detecting Number Plate..."):
-
-                try:
-
-                    detected_numbers, result_image = (
-                        detect_number_plate(uploaded_file)
-                    )
-
-                    st.subheader("Detection Result")
-
-                    if detected_numbers:
-
-                        st.success("Number Plate Detected!")
-
-                        for number, confidence in detected_numbers:
-
-                            st.write(
-                                "Vehicle Number:",
-                                number
-                            )
-
-                            st.write(
-                                "Confidence:",
-                                f"{confidence:.2%}"
-                            )
-
-                            try:
-
-                                save_record(
-                                    number,
-                                    confidence
-                                )
-
-                                st.success(
-                                    f"{number} Saved in MySQL Database!"
-                                )
-
-                            except mysql.connector.Error as err:
-
-                                st.error(
-                                    f"Database Error: {err}"
-                                )
-
-                    else:
-
-                        st.warning(
-                            "No valid number plate detected."
-                        )
-
-                    result_rgb = cv2.cvtColor(
-                        result_image,
-                        cv2.COLOR_BGR2RGB
-                    )
-
-                    st.image(
-                        result_rgb,
-                        caption="Detection Output",
-                        width=700
-                    )
-
-                except Exception as err:
-
-                    st.error(f"Error: {err}")
-
-
-# ==========================================
-# DATABASE RECORDS PAGE
-# ==========================================
-
-elif st.session_state.page == "Records":
-
-    st.title("📊 Vehicle Database Records")
-
-    try:
-
-        conn = get_connection()
-
-        query = """
-        SELECT
-            id,
-            vehicle_number,
-            confidence,
-            detection_date,
-            detection_time
-        FROM vehicle_records
-        ORDER BY id DESC
-        """
-
-        df = pd.read_sql(query, conn)
-
-        conn.close()
-
-        st.metric(
-            "Total Vehicle Records",
-            len(df)
-        )
-
-        if not df.empty:
-
-            search = st.text_input(
-                "🔍 Search Vehicle Number"
-            )
-
-            if search:
-
-                df = df[
-                    df["vehicle_number"].str.contains(
-                        search,
-                        case=False,
-                        na=False
-                    )
+            recent = df.head(10)[
+                [
+                    "vehicle_number",
+                    "confidence_percent",
+                    "detection_date",
+                    "detection_time"
                 ]
+            ].copy()
+
+            recent.columns = [
+                "Vehicle Number",
+                "Confidence",
+                "Detection Date",
+                "Detection Time"
+            ]
+
+            recent["Confidence"] = recent[
+                "Confidence"
+            ].map(lambda x: f"{x:.1f}%")
 
             st.dataframe(
-                df,
-                use_container_width=True,
+                recent,
+                width="stretch",
                 hide_index=True
-            )
-
-            csv = df.to_csv(index=False).encode("utf-8")
-
-            st.download_button(
-                "⬇️ Download CSV",
-                data=csv,
-                file_name="vehicle_records.csv",
-                mime="text/csv"
             )
 
         else:
 
             st.info("No vehicle records found.")
 
-    except Exception as err:
+    except Exception as error:
 
-        st.error(f"Database Error: {err}")
+        st.error("Database connection failed.")
+        st.code(str(error))
+
+
+# ---------------- UPLOAD ----------------
+
+elif st.session_state.page == "Upload":
+
+    st.markdown("""
+    <div class="main-title">
+        <h1>📸 Upload Vehicle Image</h1>
+        <p>Detect and recognize vehicle registration numbers</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    uploaded_file = st.file_uploader(
+        "Choose vehicle image",
+        type=["jpg", "jpeg", "png"]
+    )
+
+    if uploaded_file:
+
+        st.image(
+            uploaded_file,
+            caption="Uploaded Vehicle Image",
+            width="stretch"
+        )
+
+        if st.button(
+            "🔍 Detect Number Plate",
+            type="primary"
+        ):
+
+            try:
+
+                with st.spinner("Detecting number plates..."):
+
+                    detected, output = detect_number_plate(
+                        uploaded_file
+                    )
+
+                st.image(
+                    output,
+                    caption="Detection Result",
+                    width="stretch"
+                )
+
+                if detected:
+
+                    st.success(
+                        f"{len(detected)} number plate(s) detected"
+                    )
+
+                    for number, confidence in detected:
+
+                        try:
+
+                            save_vehicle_record(
+                                number,
+                                confidence
+                            )
+
+                            st.write(
+                                f"**{number}** | "
+                                f"Confidence: {confidence * 100:.1f}% "
+                                "| Saved successfully"
+                            )
+
+                        except Exception as error:
+
+                            st.error(
+                                f"Database save failed for {number}: {error}"
+                            )
+
+                else:
+
+                    st.warning(
+                        "No valid number plate detected. "
+                        "Try a clearer image."
+                    )
+
+            except Exception as error:
+
+                st.error(f"Detection failed: {error}")
+
+
+# ---------------- RECORDS ----------------
+
+elif st.session_state.page == "Records":
+
+    st.markdown("""
+    <div class="main-title">
+        <h1>🗂️ Vehicle Database Records</h1>
+        <p>Search and export recognized vehicle records</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    try:
+
+        df = get_data()
+
+        st.metric("Total Stored Records", len(df))
+
+        if not df.empty:
+
+            search = st.text_input(
+                "Search Vehicle Number"
+            )
+
+            filtered = df.copy()
+
+            if search:
+
+                filtered = filtered[
+                    filtered["vehicle_number"].str.contains(
+                        search.strip(),
+                        case=False,
+                        na=False
+                    )
+                ]
+
+            display = filtered[
+                [
+                    "id",
+                    "vehicle_number",
+                    "confidence_percent",
+                    "detection_date",
+                    "detection_time"
+                ]
+            ].copy()
+
+            display.columns = [
+                "ID",
+                "Vehicle Number",
+                "Confidence",
+                "Detection Date",
+                "Detection Time"
+            ]
+
+            display["Confidence"] = display[
+                "Confidence"
+            ].map(lambda x: f"{x:.1f}%")
+
+            st.dataframe(
+                display,
+                width="stretch",
+                hide_index=True
+            )
+
+            st.download_button(
+                "⬇️ Download CSV",
+                display.to_csv(index=False).encode("utf-8-sig"),
+                file_name="vehicle_records.csv",
+                mime="text/csv"
+            )
+
+        else:
+
+            st.info("No database records available.")
+
+    except Exception as error:
+
+        st.error("Unable to load database records.")
+        st.code(str(error))
